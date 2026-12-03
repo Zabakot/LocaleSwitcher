@@ -13,11 +13,11 @@ static partial class Program
     const string AppKey = @"Software\LocaleSwitcher";
     const string AppName = "LocaleSwitcher";
 
-    // Hotkey id = index + 1.
-    static readonly (string setting, Keys fallback, string title, Func<Task> run)[] Actions =
+    // Hotkey id = index + 1. The arg runs the action from the command line, e.g. bound to the Copilot key.
+    static readonly (string setting, Keys fallback, string title, string arg, Func<Task> run)[] Actions =
     {
-        ("Hotkey", Keys.Pause, "Convert layout", ConvertSelection),
-        ("TypoHotkey", Keys.Alt | Keys.End, "Fix typos", FixTypos),
+        ("Hotkey", Keys.Pause, "Convert layout", "--convert", ConvertSelection),
+        ("TypoHotkey", Keys.Alt | Keys.End, "Fix typos", "--fix-typos", FixTypos),
     };
 
     static Keys HotkeyOf(int i) => (Keys)GetSetting(Actions[i].setting, (int)Actions[i].fallback);
@@ -28,7 +28,13 @@ static partial class Program
         if (args is ["--selftest"]) Environment.Exit(SelfTest());
 
         using var mutex = new Mutex(true, "LocaleSwitcher.SingleInstance", out bool first);
-        if (!first) return;
+        if (!first)
+        {
+            // Already running: ask that instance to run the action (no window here, so focus stays put).
+            int requested = Array.FindIndex(Actions, a => args is [var arg] && arg == a.arg);
+            if (requested >= 0 && EventWaitHandle.TryOpenExisting(ActionEventName(requested), out var signal)) signal.Set();
+            return;
+        }
 
         ApplicationConfiguration.Initialize();
         InitAutostart();
@@ -82,6 +88,7 @@ static partial class Program
         menu.Items.Add("Exit", null, (_, _) => Application.Exit());
 
         tray.ContextMenuStrip = menu;
+        ListenForActionRequests();
         Application.Run();
         tray.Visible = false;
     }
@@ -94,17 +101,30 @@ static partial class Program
         {
             if (m.Msg != 0x0312) return false; // WM_HOTKEY
             int i = (int)m.WParam - 1;
-            if (busy || i < 0 || i >= Actions.Length) return true;
-            Run(Actions[i].run);
+            RunAction(i);
             return true;
         }
 
-        static async void Run(Func<Task> action)
+        public static async void RunAction(int i)
         {
+            if (busy || i < 0 || i >= Actions.Length) return;
             busy = true;
-            try { await action(); } catch (Exception ex) { Log("EX " + ex); }
+            try { await Actions[i].run(); } catch (Exception ex) { Log("EX " + ex); }
             finally { busy = false; }
         }
+    }
+
+    static string ActionEventName(int i) => $"LocaleSwitcher.Action.{Actions[i].arg}";
+
+    // `LocaleSwitcher.exe --convert` from a second process sets a named event; run it on the UI thread.
+    static void ListenForActionRequests()
+    {
+        var events = Actions.Select((_, i) => new EventWaitHandle(false, EventResetMode.AutoReset, ActionEventName(i))).ToArray();
+        var ui = SynchronizationContext.Current!;
+        new Thread(() =>
+        {
+            while (true) { int i = WaitHandle.WaitAny(events); ui.Post(_ => HotkeyFilter.RunAction(i), null); }
+        }) { IsBackground = true }.Start();
     }
 
     static Task ConvertSelection() => ReplaceSelection((text, focus) =>

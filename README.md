@@ -8,6 +8,10 @@ A small Windows tray app for people who type in more than one keyboard layout.
 
 Everything is configured from the tray icon: both hotkeys, the two Enter warnings, and *Start with Windows*.
 
+### Command line
+
+With the app running, `LocaleSwitcher.exe --convert` or `LocaleSwitcher.exe --fix-typos` runs that action on the current selection and exits immediately. Use it to bind actions to keys other tools manage, e.g. the Copilot key via AntiPilot or PowerToys.
+
 ## Requirements
 
 - Windows 10 (2004) or newer
