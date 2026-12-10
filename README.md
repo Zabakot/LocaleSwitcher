@@ -4,9 +4,10 @@ A small Windows tray app for people who type in more than one keyboard layout.
 
 - **Convert layout** (default `Pause`): select text typed in the wrong layout (`ghbdsn`) and press the hotkey — it becomes `привіт`, and the input language switches to the next layout.
 - **Fix typos** (default `Alt+End`): select text and press the hotkey — misspellings are replaced using the Windows spell checker.
+- **Convert on Alt+Shift**: select text and press Windows' own language-switch combo (Alt+Shift or Ctrl+Shift) — the selection is converted while Windows switches the language. With nothing selected it's just a normal language switch.
 - **Warn on Enter**: if the text you are about to send looks like the wrong layout (or has typos), the first Enter is blocked and a notification shows what you probably meant. Press Enter again to send as is.
 
-Everything is configured from the tray icon: both hotkeys, the two Enter warnings, and *Start with Windows*.
+Everything is configured from the tray icon: both hotkeys, Alt+Shift conversion, the two Enter warnings, and *Start with Windows*.
 
 ### Command line
 

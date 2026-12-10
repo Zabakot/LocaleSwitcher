@@ -16,15 +16,17 @@ static partial class Program
     static bool armed;     // already warned: the next Enter goes through
     static IntPtr hook;
     static readonly HookProc hookProc = OnKey; // must stay referenced while the native hook is installed
-    static bool layoutGuard, typoGuard;
+    static bool layoutGuard, typoGuard, convertOnSwitch;
+    static int switchMod;   // VK paired with Shift in Windows' language hotkey: Alt (0x12) or Ctrl (0x11); 0 = none
+    static bool comboClean; // both keys of that combo are down and nothing else was pressed since
     static Action<string, string, int>? onWarn; // (title, suggestion, index of the Actions entry that fixes it)
     static readonly Dictionary<int, ISpellChecker?> checkers = new();
     static SynchronizationContext? ui;
 
-    static void SetGuards(bool layout, bool typos)
+    static void SetGuards(bool layout, bool typos, bool onSwitch)
     {
-        (layoutGuard, typoGuard) = (layout, typos);
-        bool on = layout || typos;
+        (layoutGuard, typoGuard, convertOnSwitch) = (layout, typos, onSwitch);
+        bool on = layout || typos || onSwitch;
         if (on && checkers.Count == 0) LoadSpellCheckers();
         ui ??= new WindowsFormsSynchronizationContext();
         if (on && hook == 0) hook = SetWindowsHookEx(13, hookProc, GetModuleHandle(null), 0); // WH_KEYBOARD_LL
@@ -36,13 +38,47 @@ static partial class Program
     static IntPtr OnKey(int code, IntPtr msg, IntPtr data)
     {
         bool keyDown = msg == 0x100 || msg == 0x104;                // WM_KEYDOWN, WM_SYSKEYDOWN
+        bool keyUp = msg == 0x101 || msg == 0x105;
         bool injected = (Marshal.ReadInt32(data, 8) & 0x10) != 0;   // ours (Ctrl+C/V) or other tools
-        if (code >= 0 && keyDown && !injected)
+        if (code >= 0 && (keyDown || keyUp) && !injected)
         {
-            try { if (HandleKeyDown((uint)Marshal.ReadInt32(data))) return 1; } // 1 = swallow the key
+            try
+            {
+                uint vk = (uint)Marshal.ReadInt32(data);
+                if (convertOnSwitch && SwitchGestureStep(vk, keyDown, GetAsyncKeyState(0x10) < 0, switchMod != 0 && GetAsyncKeyState(switchMod) < 0))
+                    ui?.Post(_ => RunAction(ConvertOnLanguageSwitch), null);
+                if (keyDown && (layoutGuard || typoGuard) && HandleKeyDown(vk)) return 1; // 1 = swallow the key
+            }
             catch (Exception ex) { Log("EX " + ex); }
         }
         return CallNextHookEx(0, code, msg, data);
+    }
+
+    // Windows' language hotkey (HKCU\Keyboard Layout\Toggle): "1" or unset = Alt+Shift, "2" = Ctrl+Shift.
+    static int ReadSwitchModifier()
+    {
+        using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Keyboard Layout\Toggle");
+        return ((key?.GetValue("Language Hotkey") ?? key?.GetValue("Hotkey")) as string) switch { null or "1" => 0x12, "2" => 0x11, _ => 0 };
+    }
+
+    static string SwitchComboName => switchMod switch { 0x12 => "Alt+Shift", 0x11 => "Ctrl+Shift", _ => "language switch" };
+
+    // Fed every real key event. True when the language combo is released with nothing else pressed in
+    // between, which is exactly when Windows switches the language.
+    static bool SwitchGestureStep(uint vk, bool down, bool shiftHeld, bool modHeld)
+    {
+        if (switchMod == 0) return false;
+        bool isShift = vk is 0x10 or 0xA0 or 0xA1;
+        bool isMod = switchMod == 0x12 ? vk is 0x12 or 0xA4 or 0xA5 : vk is 0x11 or 0xA2 or 0xA3;
+        if (down)
+        {
+            if (isShift && modHeld || isMod && shiftHeld) comboClean = true;
+            else if (!isShift && !isMod) comboClean = false;
+            return false;
+        }
+        if (!(isShift || isMod) || !comboClean) return false;
+        comboClean = false;
+        return true;
     }
 
     static bool HandleKeyDown(uint vk)

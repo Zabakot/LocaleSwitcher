@@ -67,14 +67,19 @@ static partial class Program
 
         var guard = new ToolStripMenuItem("Warn on Enter if layout looks wrong") { Checked = GetSetting("EnterGuard", 1) == 1, CheckOnClick = true };
         var typoGuardItem = new ToolStripMenuItem("Warn on Enter if text has typos") { Checked = GetSetting("TypoGuard", 1) == 1, CheckOnClick = true };
+        switchMod = ReadSwitchModifier();
+        var onSwitchItem = new ToolStripMenuItem($"Convert selection on {SwitchComboName} (Windows language switch)")
+            { Checked = switchMod != 0 && GetSetting("ConvertOnSwitch", 1) == 1, CheckOnClick = true, Enabled = switchMod != 0 };
         void ApplyGuards()
         {
             SetSetting("EnterGuard", guard.Checked ? 1 : 0);
             SetSetting("TypoGuard", typoGuardItem.Checked ? 1 : 0);
-            SetGuards(guard.Checked, typoGuardItem.Checked);
+            if (switchMod != 0) SetSetting("ConvertOnSwitch", onSwitchItem.Checked ? 1 : 0);
+            SetGuards(guard.Checked, typoGuardItem.Checked, onSwitchItem.Checked);
         }
         guard.CheckedChanged += (_, _) => ApplyGuards();
         typoGuardItem.CheckedChanged += (_, _) => ApplyGuards();
+        onSwitchItem.CheckedChanged += (_, _) => ApplyGuards();
         ApplyGuards();
         onWarn = (title, text, i) => tray.ShowBalloonTip(5000, title,
             $"Did you mean: {(text.Length > 120 ? "…" + text[^120..] : text)}\nEnter again: send as is. Select + {KeyName(HotkeyOf(i))}: {Actions[i].title.ToLower()}.", ToolTipIcon.Warning);
@@ -83,6 +88,7 @@ static partial class Program
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(guard);
         menu.Items.Add(typoGuardItem);
+        menu.Items.Add(onSwitchItem);
         menu.Items.Add(autostart);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit", null, (_, _) => Application.Exit());
@@ -95,23 +101,23 @@ static partial class Program
 
     class HotkeyFilter : IMessageFilter
     {
-        static bool busy; // the hotkey can arrive again while an action awaits
-
         public bool PreFilterMessage(ref Message m)
         {
             if (m.Msg != 0x0312) return false; // WM_HOTKEY
             int i = (int)m.WParam - 1;
-            RunAction(i);
+            if (i >= 0 && i < Actions.Length) RunAction(Actions[i].run);
             return true;
         }
+    }
 
-        public static async void RunAction(int i)
-        {
-            if (busy || i < 0 || i >= Actions.Length) return;
-            busy = true;
-            try { await Actions[i].run(); } catch (Exception ex) { Log("EX " + ex); }
-            finally { busy = false; }
-        }
+    static bool busy; // a trigger can arrive again while an action awaits
+
+    static async void RunAction(Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        try { await action(); } catch (Exception ex) { Log("EX " + ex); }
+        finally { busy = false; }
     }
 
     static string ActionEventName(int i) => $"LocaleSwitcher.Action.{Actions[i].arg}";
@@ -123,21 +129,30 @@ static partial class Program
         var ui = SynchronizationContext.Current!;
         new Thread(() =>
         {
-            while (true) { int i = WaitHandle.WaitAny(events); ui.Post(_ => HotkeyFilter.RunAction(i), null); }
+            while (true) { int i = WaitHandle.WaitAny(events); ui.Post(_ => RunAction(Actions[i].run), null); }
         }) { IsBackground = true }.Start();
     }
 
-    static Task ConvertSelection() => ReplaceSelection((text, focus) =>
+    static Task ConvertSelection() => ReplaceSelection((text, focus) => ConvertToNext(text, focus, switchLayout: true));
+
+    // Triggered by Windows' own language hotkey (Alt+Shift), which also fires with nothing selected:
+    // Windows switches the language itself, and the copy must be harmless without a selection.
+    static Task ConvertOnLanguageSwitch() => ReplaceSelection((text, focus) => ConvertToNext(text, focus, switchLayout: false), onLanguageSwitch: true);
+
+    static string? ConvertToNext(string text, (IntPtr top, IntPtr hwnd, IntPtr layout) focus, bool switchLayout)
     {
         IntPtr[] layouts = GetLayouts();
         if (layouts.Length < 2) return null;
         IntPtr src = DetectSource(text, layouts, focus.layout);
         IntPtr dst = layouts[(Array.IndexOf(layouts, src) + 1) % layouts.Length];
-        // WM_INPUTLANGCHANGEREQUEST to the focused control's thread and its window's (they can differ)
-        PostMessage(focus.hwnd, 0x0050, IntPtr.Zero, dst);
-        if (focus.top != focus.hwnd) PostMessage(focus.top, 0x0050, IntPtr.Zero, dst);
+        if (switchLayout)
+        {
+            // WM_INPUTLANGCHANGEREQUEST to the focused control's thread and its window's (they can differ)
+            PostMessage(focus.hwnd, 0x0050, IntPtr.Zero, dst);
+            if (focus.top != focus.hwnd) PostMessage(focus.top, 0x0050, IntPtr.Zero, dst);
+        }
         return Convert(text, src, dst);
-    });
+    }
 
     static Task FixTypos() => ReplaceSelection((text, focus) => SpellFix(text, DetectSource(text, GetLayouts(), focus.layout)));
 
@@ -148,7 +163,7 @@ static partial class Program
     // Copies the selection, pastes transform(selection) over it (null = leave as is), then restores the
     // clipboard text in the background. Waits are awaits, so this thread keeps pumping messages: we may own
     // the clipboard, and apps copying to it (Rider, Slack) block until our thread answers.
-    static async Task ReplaceSelection(Func<string, (IntPtr top, IntPtr hwnd, IntPtr layout), string?> transform)
+    static async Task ReplaceSelection(Func<string, (IntPtr top, IntPtr hwnd, IntPtr layout), string?> transform, bool onLanguageSwitch = false)
     {
         long t0 = Environment.TickCount64;
         ResetTyped(); // the text is about to change under the Enter guard's buffer
@@ -163,18 +178,22 @@ static partial class Program
         var since = DateTimeOffset.Now;
 
         uint seq = GetClipboardSequenceNumber();
-        SendCtrl(0x43); // Ctrl+C
+        // On a language switch there's usually no selection: Ctrl+C would interrupt a terminal, Ctrl+Insert doesn't.
+        SendCtrl(onLanguageSwitch ? (byte)0x2D : (byte)0x43); // Ctrl+Insert / Ctrl+C
         for (int i = 0; i < 25 && GetClipboardSequenceNumber() == seq; i++) await Task.Delay(20);
         // Nothing copied (no selection) → clipboard still holds old content; don't paste that.
         string text = GetClipboardSequenceNumber() != seq && Clipboard.ContainsText() ? Clipboard.GetText() : "";
+        // ponytail: "no selection" heuristic: editors (Rider, VS Code) then copy the whole line, ending in a line
+        // break. Upgrade path: ask UI Automation for the selection where the app supports it.
+        bool lineCopy = onLanguageSwitch && text.EndsWith('\n');
         long copied = Environment.TickCount64 - t0;
-        if (text.Length == 0) Log("nothing copied (no selection, or the app ignored Ctrl+C)");
-        else ForgetFromHistory(text, since);
+        if (text.Length == 0 && !onLanguageSwitch) Log("nothing copied (no selection, or the app ignored Ctrl+C)");
+        if (text.Length > 0) ForgetFromHistory(text, since);
 
-        string? result = text.Length > 0 ? transform(text, focus) : null;
+        string? result = text.Length > 0 && !lineCopy ? transform(text, focus) : null;
         if (result == null || result == text)
         {
-            if (text.Length > 0) Log($"copied {text.Length} chars, nothing to change");
+            if (text.Length > 0 && !lineCopy) Log($"copied {text.Length} chars, nothing to change");
             Restore(saved, text.Length > 0);
             return;
         }
@@ -332,9 +351,10 @@ static partial class Program
 
     static void SendCtrl(byte key)
     {
+        uint ext = key == 0x2D ? 1u : 0u; // Insert is an extended key; without the flag it's Numpad 0
         keybd_event(0x11, 0, 0, 0);
-        keybd_event(key, 0, 0, 0);
-        keybd_event(key, 0, 2, 0);
+        keybd_event(key, 0, ext, 0);
+        keybd_event(key, 0, ext | 2, 0);
         keybd_event(0x11, 0, 2, 0);
     }
 
@@ -441,6 +461,13 @@ static partial class Program
         typoGuard = true;
         ok = ok && Diagnose(keys, en)?.action == 0                          // wrong layout wins over typos
                 && Diagnose(typo, en) == ("Typos?", "i have a pen", 1);
+        // Alt+Shift gesture: fires on release only if nothing else was pressed in between.
+        switchMod = 0x12;
+        bool Feed(params (uint vk, bool down, bool shift, bool alt)[] events) => events.Select(e => SwitchGestureStep(e.vk, e.down, e.shift, e.alt)).ToList().Contains(true);
+        ok = ok && Feed((0xA4, true, false, false), (0xA0, true, false, true), (0xA0, false, true, true))             // Alt, Shift, release
+                && Feed((0xA0, true, false, false), (0xA4, true, true, false), (0xA4, false, true, true))             // Shift, Alt, release
+                && !Feed((0xA4, true, false, false), (0xA0, true, false, true), (0x41, true, true, true), (0xA0, false, true, true)) // Alt+Shift+A
+                && !Feed((0xA0, true, false, false), (0x41, true, true, false), (0xA0, false, true, false));          // plain Shift+A
         return ok ? 0 : 1;
     }
 
